@@ -23,6 +23,7 @@ const PUBLIC_DIR = path.join(PROJECT_DIR, 'public');
 const DB_PATH = process.env.APP_DATA_PATH || path.join(PROJECT_DIR, 'data', 'afterwork-lyrics.sqlite');
 const PORT = Number(process.env.APP_PORT || 4173);
 const HOST = process.env.APP_HOST || '127.0.0.1';
+const REGISTRATION_ENABLED = String(process.env.ALLOW_REGISTRATION ?? 'true').toLowerCase() !== 'false';
 
 const db = createDatabase(DB_PATH);
 const netease = createNeteaseConnector();
@@ -122,10 +123,13 @@ async function handleApi(req, res, url) {
 
   if (method === 'GET' && pathname === '/api/auth/status') {
     const user = db.getUserBySession(parseCookies(req).aw_session);
-    return success(res, { authenticated: Boolean(user), user });
+    return success(res, { authenticated: Boolean(user), user, registrationEnabled: REGISTRATION_ENABLED });
   }
 
   if (method === 'POST' && pathname === '/api/auth/register') {
+    if (!REGISTRATION_ENABLED) {
+      throw Object.assign(new Error('公开访问模式已关闭新用户注册'), { status: 403, code: 'REGISTRATION_DISABLED' });
+    }
     const user = db.register(await readJson(req));
     const session = db.createSession(user.id);
     return sendSession(res, req, user, session.token, 201);

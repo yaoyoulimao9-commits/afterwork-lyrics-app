@@ -4,6 +4,7 @@ const toastRegion = document.querySelector('#toastRegion');
 
 const state = {
   authMode: 'login',
+  registrationEnabled: true,
   view: 'home',
   homeMode: 'library',
   bootstrap: null,
@@ -359,6 +360,7 @@ function emptyCollection(title, description) {
 }
 
 function renderAuth(mode = state.authMode) {
+  if (!state.registrationEnabled && mode === 'register') mode = 'login';
   state.authMode = mode;
   const registering = mode === 'register';
   app.innerHTML = `<section class="auth-screen">
@@ -379,7 +381,7 @@ function renderAuth(mode = state.authMode) {
         <div id="authError"></div>
         <button class="primary-btn wide" type="submit">${registering ? '注册并进入' : '登录'}</button>
       </form>
-      <button class="auth-switch" data-action="auth-mode" data-mode="${registering ? 'login' : 'register'}">${registering ? '已有账户？返回登录' : '第一次使用？创建账户'}</button>
+      ${state.registrationEnabled ? `<button class="auth-switch" data-action="auth-mode" data-mode="${registering ? 'login' : 'register'}">${registering ? '已有账户？返回登录' : '第一次使用？创建账户'}</button>` : `<p class="auth-closed">公开访问模式 · 仅限已有账户登录</p>`}
       <p class="auth-footnote">密码只以加盐摘要保存在后端，浏览器使用 HttpOnly 安全会话。</p>
     </div>
   </section>`;
@@ -692,6 +694,7 @@ document.addEventListener('keydown', async (event) => {
   applyTheme();
   try {
     const auth = await api('/api/auth/status');
+    state.registrationEnabled = auth.registrationEnabled !== false;
     if (!auth.authenticated) return renderAuth('login');
     state.bootstrap = await api('/api/bootstrap');
     return render();

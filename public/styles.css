@@ -410,6 +410,7 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 3px s
 .auth-copy { margin: 0 0 22px; color: var(--muted); font-size: 13px; line-height: 1.6; }
 .auth-form .primary-btn { min-height: 52px; }
 .auth-switch { width: 100%; margin-top: 14px; padding: 8px; border: 0; color: var(--ink); background: transparent; text-decoration: underline; text-underline-offset: 4px; font-weight: 850; cursor: pointer; }
+.auth-closed { margin: 16px 0 0; padding: 9px 12px; text-align: center; border: 2px solid var(--line); border-radius: 999px; background: var(--yellow); font-size: 11px; font-weight: 900; }
 .auth-footnote { margin: 18px auto 0; max-width: 360px; text-align: center; color: var(--muted); font-size: 10px; line-height: 1.5; }
 
 @media (min-width: 680px) {
