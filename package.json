@@ -1,0 +1,17 @@
+{
+  "name": "afterwork-lyrics-app",
+  "version": "0.3.0",
+  "private": true,
+  "description": "下班说：歌单驱动的英语歌词学习全栈应用",
+  "type": "commonjs",
+  "scripts": {
+    "start": "node server.js",
+    "check": "node --check server.js && node --check src/database.js && node --check src/netease-connector.js && node --check src/learning-engine.js && node --check public/app.js"
+  },
+  "optionalDependencies": {
+    "@music163/ncm-cli": "0.1.6"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}
