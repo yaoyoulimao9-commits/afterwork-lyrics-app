@@ -5,6 +5,7 @@ const { URL } = require('node:url');
 const { createDatabase } = require('./src/database');
 const { createNeteaseConnector } = require('./src/netease-connector');
 const { createLearningContent } = require('./src/learning-engine');
+const { createDictionaryService } = require('./src/dictionary-service');
 
 const PROJECT_DIR = __dirname;
 const ENV_PATH = path.join(PROJECT_DIR, '.env');
@@ -27,6 +28,14 @@ const REGISTRATION_ENABLED = String(process.env.ALLOW_REGISTRATION ?? 'true').to
 
 const db = createDatabase(DB_PATH);
 const netease = createNeteaseConnector();
+const dictionary = createDictionaryService(PROJECT_DIR);
+
+function enrichTrack(track) {
+  return {
+    ...track,
+    lyrics: track.lyrics.map((line) => ({ ...line, phrases: dictionary.detectPhrases(line.text) })),
+  };
+}
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -161,6 +170,7 @@ async function handleApi(req, res, url) {
   if (method === 'GET' && pathname === '/api/bootstrap') {
     const data = db.bootstrap(userId);
     data.connector = await netease.status();
+    data.dictionary = dictionary.status();
     return success(res, data);
   }
 
@@ -199,7 +209,44 @@ async function handleApi(req, res, url) {
   if (params && method === 'DELETE') return success(res, db.deletePlaylist(userId, params[0]));
 
   params = routeMatch(pathname, /^\/api\/tracks\/(\d+)$/);
-  if (params && method === 'GET') return success(res, db.getTrack(userId, params[0]));
+  if (params && method === 'GET') {
+    return success(res, enrichTrack(db.getTrack(userId, params[0])));
+  }
+
+  params = routeMatch(pathname, /^\/api\/tracks\/(\d+)\/knowledge$/);
+  if (params && method === 'POST') {
+    const body = await readJson(req);
+    const track = db.getTrack(userId, params[0]);
+    const line = track.lyrics.find((entry) => entry.line_index === Number(body.lineIndex));
+    if (!line) throw Object.assign(new Error('歌词行不存在'), { status: 404, code: 'LYRIC_LINE_NOT_FOUND' });
+    const requestedType = body.type === 'sentence' ? 'sentence' : body.type === 'phrase' ? 'phrase' : 'word';
+    const phraseTerms = dictionary.detectPhrases(line.text)
+      .filter((phrase) => phrase.term.toLowerCase().includes(String(body.term || '').toLowerCase()))
+      .map((phrase) => phrase.term);
+    const item = dictionary.lookup(requestedType === 'sentence' ? line.text : body.term, {
+      type: requestedType,
+      translation: line.translation,
+      example: line.text,
+      collocations: phraseTerms,
+    });
+    if (!item) throw Object.assign(new Error('没有识别出可学习的英文内容'), { status: 422, code: 'DICTIONARY_MISS' });
+    return success(res, db.createKnowledgeItem(userId, params[0], item, line.line_index), 201);
+  }
+
+  params = routeMatch(pathname, /^\/api\/tracks\/(\d+)\/playback$/);
+  if (params && method === 'GET') {
+    const target = db.getTrackSyncTarget(userId, params[0]);
+    const ids = await netease.resolvePlayback(target.source_track_id, target.source_original_id);
+    db.updateTrackOriginalId(userId, params[0], ids.originalId);
+    return success(res, {
+      available: true,
+      originalId: ids.originalId,
+      audioUrl: `https://music.163.com/song/media/outer/url?id=${encodeURIComponent(ids.originalId)}.mp3`,
+      embedUrl: `https://music.163.com/outchain/player?type=2&id=${encodeURIComponent(ids.originalId)}&auto=0&height=66`,
+      webUrl: `https://music.163.com/song?id=${encodeURIComponent(ids.originalId)}`,
+      notice: '音频是否可播取决于网易云账号权限与歌曲版权。',
+    });
+  }
 
   params = routeMatch(pathname, /^\/api\/tracks\/(\d+)\/sync-lyrics$/);
   if (params && method === 'POST') {
@@ -210,12 +257,19 @@ async function handleApi(req, res, url) {
       throw Object.assign(new Error('网易云暂未返回这首歌的可用歌词，可能受版权或纯音乐限制'), { status: 422, code: 'NCM_LYRIC_UNAVAILABLE' });
     }
     const saved = db.saveTrackLearning(userId, params[0], learning);
-    return success(res, { ...saved, track: db.getTrack(userId, params[0]) });
+    return success(res, { ...saved, track: enrichTrack(db.getTrack(userId, params[0])) });
   }
 
   params = routeMatch(pathname, /^\/api\/favorites\/(\d+)$/);
   if (params && method === 'POST') return success(res, db.toggleFavorite(userId, params[0], true), 201);
   if (params && method === 'DELETE') return success(res, db.toggleFavorite(userId, params[0], false));
+
+  params = routeMatch(pathname, /^\/api\/knowledge\/(\d+)$/);
+  if (params && method === 'GET') return success(res, db.getKnowledgeItem(userId, params[0]));
+
+  params = routeMatch(pathname, /^\/api\/checkins\/(\d+)$/);
+  if (params && method === 'POST') return success(res, db.toggleCheckin(userId, params[0], true), 201);
+  if (params && method === 'DELETE') return success(res, db.toggleCheckin(userId, params[0], false));
 
   if (method === 'GET' && pathname === '/api/exercises') return success(res, db.getExerciseQueue(userId));
   params = routeMatch(pathname, /^\/api\/exercises\/items\/(\d+)$/);
@@ -275,12 +329,13 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(PORT, HOST, () => {
-  console.log(`下班说 v2 已启动：http://${HOST}:${PORT}`);
+  console.log(`下班说 v4 已启动：http://${HOST}:${PORT}`);
   console.log(`数据库：${DB_PATH}`);
 });
 
 function shutdown() {
   server.close(() => {
+    dictionary.close();
     db.close();
     process.exit(0);
   });
@@ -288,3 +343,4 @@ function shutdown() {
 
 process.on('SIGINT', shutdown);
 process.on('SIGTERM', shutdown);
+

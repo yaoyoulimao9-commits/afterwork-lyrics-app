@@ -14,9 +14,20 @@ const state = {
   exercise: null,
   answerFeedback: null,
   collections: null,
-  myTab: 'words',
+  myTab: 'saved',
+  collectionFilter: 'all',
   categoryFilter: 'all',
+  playback: { trackId: null, audioUrl: '', embedUrl: '', webUrl: '', currentTime: 0, duration: 0, playing: false, error: '' },
   theme: localStorage.getItem('afterwork-theme') || 'comic-night',
+};
+
+let audioElement = null;
+let activeLyricIndex = -1;
+
+const partOfSpeechLabels = {
+  verb: '动词', noun: '名词', adjective: '形容词', adverb: '副词', preposition: '介词',
+  pronoun: '代词', conjunction: '连词', determiner: '限定词', numeral: '数词',
+  interjection: '感叹词', phrase: '短语', sentence: '句子', other: '其他',
 };
 
 const themes = {
@@ -32,6 +43,28 @@ function escapeHtml(value) {
     .replaceAll('>', '&gt;')
     .replaceAll('"', '&quot;')
     .replaceAll("'", '&#039;');
+}
+
+function formatTime(seconds) {
+  const value = Number.isFinite(Number(seconds)) ? Math.max(0, Number(seconds)) : 0;
+  return `${Math.floor(value / 60)}:${String(Math.floor(value % 60)).padStart(2, '0')}`;
+}
+
+function knowledgeLabel(item) {
+  return partOfSpeechLabels[item?.part_of_speech] || (item?.type === 'phrase' ? '短语' : '单词');
+}
+
+function speakTerm(term, locale = 'en-US', rate = 0.9) {
+  if (!('speechSynthesis' in window)) return toast('当前浏览器不支持语音朗读', 'error');
+  window.speechSynthesis.cancel();
+  const utterance = new SpeechSynthesisUtterance(String(term || ''));
+  utterance.lang = locale;
+  utterance.rate = Number(rate) || 0.9;
+  const voices = window.speechSynthesis.getVoices();
+  utterance.voice = voices.find((voice) => voice.lang.toLowerCase().startsWith(locale.toLowerCase()))
+    || voices.find((voice) => voice.lang.toLowerCase().startsWith('en'))
+    || null;
+  window.speechSynthesis.speak(utterance);
 }
 
 function applyTheme() {
@@ -213,39 +246,59 @@ function playlistPageMarkup() {
 }
 
 function renderLyricLine(line, items) {
-  const targets = items.filter((item) => item.source_line_index === line.line_index);
-  if (!targets.length) return escapeHtml(line.text);
-  const matches = [];
-  targets.forEach((item) => {
-    const index = line.text.toLowerCase().indexOf(item.term.toLowerCase());
-    if (index >= 0) matches.push({ index, length: item.term.length, item });
-  });
-  matches.sort((a, b) => a.index - b.index);
+  const targets = items.filter((item) => item.source_line_index === line.line_index && item.part_of_speech !== 'sentence');
+  const pattern = /[A-Za-z]+(?:['’][A-Za-z]+)*|\d+(?:st|nd|rd|th)/gi;
   let cursor = 0;
   let output = '';
-  matches.forEach((match) => {
-    if (match.index < cursor) return;
+  let match;
+  while ((match = pattern.exec(line.text))) {
     output += escapeHtml(line.text.slice(cursor, match.index));
-    output += `<button class="lyric-term" data-action="knowledge" data-id="${match.item.id}">${escapeHtml(line.text.slice(match.index, match.index + match.length))}</button>`;
-    cursor = match.index + match.length;
-  });
+    const normalized = match[0].replace(/[’‘]/g, "'").toLowerCase();
+    const existing = targets.find((item) => item.type === 'word' && item.term.replace(/[’‘]/g, "'").toLowerCase() === normalized);
+    output += `<button class="lyric-word ${existing ? 'learned' : ''}" data-action="${existing ? 'knowledge' : 'lookup-term'}" ${existing ? `data-id="${existing.id}"` : `data-term="${escapeHtml(match[0])}" data-type="word" data-line-index="${line.line_index}"`}>${escapeHtml(match[0])}</button>`;
+    cursor = match.index + match[0].length;
+  }
   return output + escapeHtml(line.text.slice(cursor));
+}
+
+function phraseChipsMarkup(line, items) {
+  const phrases = Array.isArray(line.phrases) ? line.phrases : [];
+  if (!phrases.length) return '';
+  return `<div class="lyric-phrases"><span>短语</span>${phrases.map((phrase) => {
+    const existing = items.find((item) => item.source_line_index === line.line_index
+      && item.part_of_speech === 'phrase' && item.term.toLowerCase() === phrase.term.toLowerCase());
+    return `<button class="phrase-chip ${existing ? 'learned' : ''}" data-action="${existing ? 'knowledge' : 'lookup-term'}" ${existing ? `data-id="${existing.id}"` : `data-term="${escapeHtml(phrase.term)}" data-type="phrase" data-line-index="${line.line_index}"`} title="${escapeHtml(phrase.definition)}">${escapeHtml(phrase.term)}</button>`;
+  }).join('')}</div>`;
 }
 
 function lyricsPageMarkup() {
   const track = state.track;
+  const isNetease = String(track.playlist_source).startsWith('netease');
+  const playback = state.playback.trackId === track.id ? state.playback : { currentTime: 0, duration: track.duration_ms / 1000, playing: false, webUrl: '', error: '' };
   return `<section class="page"><div class="lyrics-page">
     <div class="lyrics-header">
       <button class="icon-btn" data-action="back-playlist" aria-label="返回歌单">←</button>
       <div><p class="eyebrow">LYRIC LAB · ${track.playlist_source === 'demo' ? '明确功能演示' : '网易云歌单'}</p><h2>${escapeHtml(track.title)}</h2><p>${escapeHtml(track.artist)} · ${escapeHtml(track.playlist_name)}</p></div>
     </div>
-    <div class="player-strip">
-      <button class="round-play" aria-label="播放演示">▶</button>
-      <div class="timeline"><span></span></div>
-      <small>${Math.floor(track.duration_ms / 60000)}:${String(Math.floor((track.duration_ms % 60000) / 1000)).padStart(2, '0')}</small>
+    <div class="player-strip player-real ${playback.error ? 'has-error' : ''}">
+      <button class="round-play" data-action="toggle-play" aria-label="${playback.playing ? '暂停' : '播放'}" ${isNetease ? '' : 'disabled'}>${playback.playing ? 'Ⅱ' : '▶'}</button>
+      <div class="player-main">
+        <div class="player-meta"><strong>${isNetease ? '网易云在线播放' : '演示歌曲无音频'}</strong><span id="playerStatus">${escapeHtml(playback.error || (isNetease ? '点击播放，边听边学' : '仅用于体验学习流程'))}</span></div>
+        <div class="timeline-row"><span id="elapsedTime">${formatTime(playback.currentTime)}</span><input id="audioSeek" class="audio-seek" type="range" min="0" max="${Math.max(1, playback.duration || track.duration_ms / 1000)}" value="${playback.currentTime || 0}" step="0.1" aria-label="音乐进度"><span id="durationTime">${formatTime(playback.duration || track.duration_ms / 1000)}</span></div>
+      </div>
+      <select id="audioSpeed" class="speed-select" aria-label="播放速度"><option value="0.75">0.75×</option><option value="1" selected>1×</option><option value="1.25">1.25×</option></select>
+      <audio id="trackAudio" preload="metadata"></audio>
+      ${playback.webUrl ? `<a class="netease-link" href="${escapeHtml(playback.webUrl)}" target="_blank" rel="noreferrer">网易云打开 ↗</a>` : ''}
     </div>
-    <p class="lyrics-hint">带粉色下划线的是可学习词汇或短语。点击即可查看意思、用法、搭配，并跳转练习。</p>
-    ${track.lyrics.length ? `<div class="lyrics-list">${track.lyrics.map((line) => `<p class="lyric-line">${renderLyricLine(line, track.knowledgeItems)}<span class="lyric-translation">${escapeHtml(line.translation)}</span></p>`).join('')}</div>` : `<div class="empty-state lyric-empty"><h3>还没有可用歌词</h3><p>点击下面的按钮，从网易云官方接口同步这首歌的歌词。纯音乐或受版权限制的歌曲可能仍无法获取。</p>${String(track.playlist_source).startsWith('netease') ? `<button class="primary-btn" data-action="sync-lyrics" data-id="${track.id}">同步官方歌词</button>` : ''}</div>`}
+    ${playback.error && playback.embedUrl ? `<div class="netease-embed"><strong>版权备用播放器</strong><span>这首歌无法通过网页音轨直播，可在下方网易云官方播放器手动点播；此时歌词不能自动跟随。</span><iframe src="${escapeHtml(playback.embedUrl)}" title="网易云音乐官方播放器" loading="lazy" allow="autoplay"></iframe></div>` : ''}
+    <p class="lyrics-hint"><strong>每个英文单词都可以点击。</strong> 彩色短语标签可单独学习；点击时间可从该句开始播放，右侧书签收藏整句。</p>
+    ${track.lyrics.length ? `<div class="lyrics-list" id="lyricsList">${track.lyrics.map((line) => {
+      const sentence = track.knowledgeItems.find((item) => item.source_line_index === line.line_index && item.part_of_speech === 'sentence');
+      return `<article class="lyric-line" data-line-index="${line.line_index}" data-start-ms="${line.start_ms}" data-end-ms="${line.end_ms}">
+        <div class="lyric-line-tools"><button class="lyric-time" data-action="seek-line" data-ms="${line.start_ms}">${formatTime(line.start_ms / 1000)}</button><button class="sentence-save ${sentence?.is_favorite ? 'saved' : ''}" data-action="save-sentence" data-id="${sentence?.id || ''}" data-line-index="${line.line_index}" aria-label="收藏整句">${sentence?.is_favorite ? '已收藏' : '收藏整句'}</button></div>
+        <p>${renderLyricLine(line, track.knowledgeItems)}</p><span class="lyric-translation">${escapeHtml(line.translation)}</span>${phraseChipsMarkup(line, track.knowledgeItems)}
+      </article>`;
+    }).join('')}</div>` : `<div class="empty-state lyric-empty"><h3>还没有可用歌词</h3><p>点击下面的按钮，从网易云官方接口同步这首歌的歌词。纯音乐或受版权限制的歌曲可能仍无法获取。</p>${isNetease ? `<button class="primary-btn" data-action="sync-lyrics" data-id="${track.id}">同步官方歌词</button>` : ''}</div>`}
   </div></section>`;
 }
 
@@ -253,7 +306,7 @@ function practiceMarkup() {
   const pending = state.exerciseQueue.filter((item) => !item.passed);
   const passed = state.exerciseQueue.filter((item) => item.passed);
   return `<section class="page">
-    <div class="page-heading"><div><p class="eyebrow">5 QUESTIONS · THEN PASS</p><h2>练到刚刚好</h2><p>每个单词或短语固定 5 题，答完即通过；答错的留给错题复习。</p></div></div>
+    <div class="page-heading"><div><p class="eyebrow">5 QUESTIONS · THEN PASS</p><h2>练到刚刚好</h2><p>每个单词、短语或句子固定 5 题，答完即通过；答错的留给错题复习。</p></div></div>
     <div class="stats-grid">
       <div class="stat-card" style="--stat-color:var(--yellow)"><strong>${pending.length}</strong><span>待通关</span></div>
       <div class="stat-card" style="--stat-color:var(--lime)"><strong>${passed.length}</strong><span>已通过</span></div>
@@ -262,7 +315,7 @@ function practiceMarkup() {
     </div>
     ${state.exerciseQueue.length ? `<div class="queue-list">${state.exerciseQueue.map((item) => `
       <article class="queue-card">
-        <div><span class="type-tag">${item.type === 'word' ? '单词' : '短语'}</span><h3>${escapeHtml(item.term)}</h3><p>${escapeHtml(item.definition)} · ${escapeHtml(item.track_title)}</p></div>
+        <div><span class="type-tag">${knowledgeLabel(item)}</span><h3>${escapeHtml(item.term)}</h3><p>${escapeHtml(item.definition)} · ${escapeHtml(item.track_title)}</p></div>
         <button class="progress-pill ${item.passed ? 'passed' : ''}" data-action="open-exercise" data-id="${item.id}">${item.passed ? '已通过 ✓' : `${item.answered_count}/5 →`}</button>
       </article>`).join('')}</div>` : `<div class="empty-state"><h3>还没有练习内容</h3><p>导入带英文歌词的歌单，或载入明确标记的功能演示后再开始。</p><button class="secondary-btn" data-nav="home">去歌单</button></div>`}
   </section>`;
@@ -312,7 +365,7 @@ function passMarkup(exercise) {
 function reviewMarkup() {
   const collections = state.collections;
   const wrong = collections.wrong;
-  const saved = [...collections.words, ...collections.phrases].slice(0, 6);
+  const saved = collections.favorites.slice(0, 6);
   return `<section class="page">
     <div class="page-heading"><div><p class="eyebrow">REVIEW WITHOUT THE LOOP</p><h2>复习有去处</h2><p>这里只处理真正需要回看的内容，不把已通过题目无限塞回来。</p></div></div>
     <div class="section-head"><div><h3>待解决错题</h3><p>${wrong.length} 道</p></div><button class="tiny-btn" data-nav="my" data-my-tab="wrong">查看全部</button></div>
@@ -323,7 +376,7 @@ function reviewMarkup() {
 }
 
 function collectionMarkup(item) {
-  return `<article class="collection-card"><div><span class="type-tag">${item.type === 'word' ? '单词' : '短语'}</span><h3>${escapeHtml(item.term)}</h3><p>${escapeHtml(item.definition)} · 来自 ${escapeHtml(item.track_title)}</p></div><button class="tiny-btn" data-action="open-exercise" data-id="${item.id}">练习</button></article>`;
+  return `<article class="collection-card"><div><span class="type-tag">${knowledgeLabel(item)}</span><h3>${escapeHtml(item.term)}</h3><p>${escapeHtml(item.definition)} · 来自 ${escapeHtml(item.track_title)}</p><small>${item.checked_in_today ? '今日已打卡' : `累计打卡 ${item.checkin_count || 0} 次`}</small></div><div class="collection-actions"><button class="tiny-btn" data-action="speak" data-term="${escapeHtml(item.term)}" aria-label="朗读">发音</button><button class="tiny-btn" data-action="knowledge" data-id="${item.id}">学习</button><button class="tiny-btn" data-action="open-exercise" data-id="${item.id}">练习</button></div></article>`;
 }
 
 function wrongMarkup(item) {
@@ -332,10 +385,20 @@ function wrongMarkup(item) {
 
 function myMarkup() {
   const data = state.collections;
-  const tabs = [['words', '收藏单词', data.words.length], ['phrases', '收藏短语', data.phrases.length], ['wrong', '错题', data.wrong.length], ['account', '用户信息', '']];
+  const tabs = [['saved', '收藏分类', data.favorites.length], ['wrong', '错题', data.wrong.length], ['account', '用户信息', '']];
+  const filters = [
+    ['all', '全部'], ['verb', '动词'], ['noun', '名词'], ['adjective', '形容词'], ['adverb', '副词'],
+    ['preposition', '介词'], ['pronoun', '代词'], ['conjunction', '连词'], ['phrase', '短语'], ['sentence', '句子'], ['other', '其他'],
+    ['determiner', '限定词'], ['numeral', '数词'], ['interjection', '感叹词'],
+  ];
+  const visibleFavorites = state.collectionFilter === 'all'
+    ? data.favorites
+    : data.favorites.filter((item) => (item.part_of_speech || 'other') === state.collectionFilter);
   let content = '';
-  if (state.myTab === 'words') content = data.words.length ? `<div class="collection-list">${data.words.map(collectionMarkup).join('')}</div>` : emptyCollection('还没有收藏单词', '点击歌词里的单词，在知识卡中收藏。');
-  if (state.myTab === 'phrases') content = data.phrases.length ? `<div class="collection-list">${data.phrases.map(collectionMarkup).join('')}</div>` : emptyCollection('还没有收藏短语', '歌词里的固定表达和搭配可以单独收藏。');
+  if (state.myTab === 'saved') content = `<div class="collection-filters">${filters.map(([id, label]) => {
+    const count = id === 'all' ? data.favorites.length : data.favorites.filter((item) => (item.part_of_speech || 'other') === id).length;
+    return `<button class="filter-chip ${state.collectionFilter === id ? 'active' : ''}" data-collection-filter="${id}">${label} · ${count}</button>`;
+  }).join('')}</div>${visibleFavorites.length ? `<div class="collection-list">${visibleFavorites.map(collectionMarkup).join('')}</div>` : emptyCollection('这个分类还没有收藏', '回到歌词页点击任意单词、短语或“收藏整句”。')}`;
   if (state.myTab === 'wrong') content = data.wrong.length ? `<div class="collection-list">${data.wrong.map(wrongMarkup).join('')}</div>` : emptyCollection('错题本是空的', '答错题目后会自动出现，不影响知识点 5 题通关。');
   if (state.myTab === 'account') content = `
     <div class="collection-card"><div><h3>昵称</h3><p>${escapeHtml(data.user.name)}</p></div></div>
@@ -347,7 +410,7 @@ function myMarkup() {
     <div class="stats-grid">
       <div class="stat-card" style="--stat-color:var(--yellow)"><strong>${data.stats.playlistCount}</strong><span>歌单</span></div>
       <div class="stat-card" style="--stat-color:var(--pink)"><strong>${data.stats.favoriteCount}</strong><span>收藏</span></div>
-      <div class="stat-card" style="--stat-color:var(--lime)"><strong>${data.stats.passedCount}</strong><span>已通过</span></div>
+      <div class="stat-card" style="--stat-color:var(--lime)"><strong>${data.stats.todayCheckins || 0}</strong><span>今日打卡</span></div>
       <div class="stat-card" style="--stat-color:var(--cyan)"><strong>${data.stats.wrongCount}</strong><span>错题</span></div>
     </div>
     <div class="tabs">${tabs.map(([id, label, count]) => `<button class="tab-btn ${state.myTab === id ? 'active' : ''}" data-my-tab="${id}">${label}${count === '' ? '' : ` · ${count}`}</button>`).join('')}</div>
@@ -388,6 +451,96 @@ function renderAuth(mode = state.authMode) {
   app.querySelector('input')?.focus();
 }
 
+function updatePlayerUi() {
+  if (!audioElement || !state.track || state.playback.trackId !== state.track.id) return;
+  const duration = Number.isFinite(audioElement.duration) ? audioElement.duration : (state.track.duration_ms / 1000 || 0);
+  state.playback.duration = duration;
+  state.playback.currentTime = audioElement.currentTime || 0;
+  state.playback.playing = !audioElement.paused;
+  const playButton = document.querySelector('[data-action="toggle-play"]');
+  if (playButton) { playButton.textContent = state.playback.playing ? 'Ⅱ' : '▶'; playButton.setAttribute('aria-label', state.playback.playing ? '暂停' : '播放'); }
+  const seek = document.querySelector('#audioSeek');
+  if (seek) { seek.max = Math.max(1, duration); seek.value = state.playback.currentTime; }
+  const elapsed = document.querySelector('#elapsedTime');
+  const total = document.querySelector('#durationTime');
+  if (elapsed) elapsed.textContent = formatTime(state.playback.currentTime);
+  if (total) total.textContent = formatTime(duration);
+  const status = document.querySelector('#playerStatus');
+  if (status && !state.playback.error) status.textContent = state.playback.playing ? '正在播放 · 点击歌词时间可跳转' : '已暂停 · 点击继续播放';
+  syncLyricHighlight(state.playback.currentTime * 1000);
+}
+
+function syncLyricHighlight(currentMs) {
+  const lines = [...document.querySelectorAll('.lyric-line[data-line-index]')];
+  const active = lines.find((line) => currentMs >= Number(line.dataset.startMs) && currentMs < Number(line.dataset.endMs));
+  const nextIndex = active ? Number(active.dataset.lineIndex) : -1;
+  if (nextIndex === activeLyricIndex) return;
+  activeLyricIndex = nextIndex;
+  lines.forEach((line) => line.classList.toggle('active', Number(line.dataset.lineIndex) === nextIndex));
+}
+
+function initLyricsPlayer() {
+  audioElement = document.querySelector('#trackAudio');
+  if (!audioElement || !state.track) return;
+  if (state.playback.trackId !== state.track.id) {
+    state.playback = { trackId: state.track.id, audioUrl: '', embedUrl: '', webUrl: '', currentTime: 0, duration: state.track.duration_ms / 1000 || 0, playing: false, error: '' };
+  }
+  if (state.playback.audioUrl) audioElement.src = state.playback.audioUrl;
+  audioElement.addEventListener('loadedmetadata', () => {
+    if (state.playback.currentTime > 0 && state.playback.currentTime < audioElement.duration) audioElement.currentTime = state.playback.currentTime;
+    updatePlayerUi();
+  });
+  audioElement.addEventListener('timeupdate', updatePlayerUi);
+  audioElement.addEventListener('play', updatePlayerUi);
+  audioElement.addEventListener('pause', updatePlayerUi);
+  audioElement.addEventListener('ended', updatePlayerUi);
+  audioElement.addEventListener('error', () => {
+    if (!state.playback.audioUrl) return;
+    state.playback.playing = false;
+    state.playback.audioUrl = '';
+    state.playback.error = '网易云没有向浏览器返回可播放音频，可能是会员或版权限制。';
+    render();
+  }, { once: true });
+  const seek = document.querySelector('#audioSeek');
+  seek?.addEventListener('input', () => {
+    if (!audioElement.src) return;
+    audioElement.currentTime = Number(seek.value || 0);
+    updatePlayerUi();
+  });
+  document.querySelector('#audioSpeed')?.addEventListener('change', (event) => {
+    audioElement.playbackRate = Number(event.target.value || 1);
+    toast(`播放速度已切换为 ${event.target.value}×`);
+  });
+  updatePlayerUi();
+}
+
+async function ensurePlaybackSource() {
+  if (!state.track || !String(state.track.playlist_source).startsWith('netease')) throw new Error('演示歌曲没有音频文件');
+  if (state.playback.audioUrl && audioElement?.src) return;
+  const status = document.querySelector('#playerStatus');
+  if (status) status.textContent = '正在向网易云请求播放信息…';
+  const playback = await api(`/api/tracks/${state.track.id}/playback`);
+  state.playback = { ...state.playback, trackId: state.track.id, audioUrl: playback.audioUrl, embedUrl: playback.embedUrl, webUrl: playback.webUrl, error: '' };
+  audioElement.src = playback.audioUrl;
+  audioElement.load();
+}
+
+async function togglePlayback() {
+  if (!audioElement) return;
+  if (audioElement.paused) {
+    await ensurePlaybackSource();
+    await audioElement.play();
+  } else audioElement.pause();
+  updatePlayerUi();
+}
+
+async function seekToLyric(ms) {
+  await ensurePlaybackSource();
+  audioElement.currentTime = Math.max(0, Number(ms || 0) / 1000);
+  await audioElement.play();
+  updatePlayerUi();
+}
+
 function render() {
   if (!state.bootstrap) return;
   let content;
@@ -399,6 +552,7 @@ function render() {
   else if (state.view === 'review') content = reviewMarkup();
   else content = myMarkup();
   renderShell(content);
+  if (state.view === 'home' && state.homeMode === 'lyrics' && state.track) initLyricsPlayer();
 }
 
 function openModal(content, extraClass = '') {
@@ -500,13 +654,15 @@ function openConfirm({ title, description, confirmLabel = '确定', danger = fal
 }
 
 function openKnowledge(item) {
-  openModal(`${modalHeader(item.type === 'word' ? '歌词单词' : '歌词短语', item.phonetic || '来自当前歌词语境')}
-    <div class="knowledge-term">${escapeHtml(item.term)}</div>
+  const collocations = Array.isArray(item.collocations) ? item.collocations : [];
+  openModal(`${modalHeader(`歌词${knowledgeLabel(item)}`, item.phonetic || '来自当前歌词语境')}
+    <div class="knowledge-title-row"><div><span class="type-tag">${knowledgeLabel(item)}</span><div class="knowledge-term">${escapeHtml(item.term)}</div></div><div class="speech-actions"><button class="speech-btn" data-action="speak" data-term="${escapeHtml(item.term)}" data-locale="en-US">US 发音</button><button class="speech-btn" data-action="speak" data-term="${escapeHtml(item.term)}" data-locale="en-GB">UK 发音</button></div></div>
     <div class="knowledge-detail"><h4>在歌词里的意思</h4><p>${escapeHtml(item.definition)}</p></div>
     <div class="knowledge-detail"><h4>怎么用</h4><p>${escapeHtml(item.usage)}</p></div>
-    <div class="knowledge-detail"><h4>常见搭配</h4><div class="collocation-list">${item.collocations.map((value) => `<span>${escapeHtml(value)}</span>`).join('')}</div></div>
+    <div class="knowledge-detail"><h4>常见搭配</h4><div class="collocation-list">${collocations.length ? collocations.map((value) => `<span>${escapeHtml(value)}</span>`).join('') : '<span>结合当前歌词记忆</span>'}</div></div>
     <div class="knowledge-detail"><h4>例句</h4><p>${escapeHtml(item.example)}</p></div>
-    <div class="modal-actions"><button class="secondary-btn" data-action="favorite" data-id="${item.id}" data-enabled="${item.is_favorite ? 'false' : 'true'}">${item.is_favorite ? '取消收藏' : '♡ 收藏'}</button><button class="primary-btn" data-action="practice-item" data-id="${item.id}">去做 5 题</button></div>`, 'knowledge-card');
+    <div class="knowledge-progress"><span>${item.checked_in_today ? '今天已经打卡' : `累计打卡 ${item.checkin_count || 0} 次`}</span><span>${item.passed ? '5 题已通过' : '等待练习'}</span></div>
+    <div class="modal-actions knowledge-actions"><button class="secondary-btn" data-action="favorite" data-id="${item.id}" data-enabled="${item.is_favorite ? 'false' : 'true'}">${item.is_favorite ? '取消收藏' : '收藏'}</button><button class="secondary-btn" data-action="checkin" data-id="${item.id}" data-enabled="${item.checked_in_today ? 'false' : 'true'}">${item.checked_in_today ? '取消今日打卡' : '今日打卡'}</button><button class="primary-btn" data-action="practice-item" data-id="${item.id}">去做 5 题</button></div>`, 'knowledge-card');
 }
 
 function openProfileModal() {
@@ -545,6 +701,22 @@ async function loadPractice() {
 
 async function loadCollections() { state.collections = await api('/api/me/collections'); }
 
+async function ensureKnowledge(trigger, forcedType = '') {
+  const existingId = Number(trigger.dataset.id || 0);
+  if (existingId) return api(`/api/knowledge/${existingId}`);
+  if (!state.track) throw new Error('请先打开一首歌曲');
+  const lineIndex = Number(trigger.dataset.lineIndex);
+  const line = state.track.lyrics.find((entry) => entry.line_index === lineIndex);
+  const type = forcedType || trigger.dataset.type || 'word';
+  const term = type === 'sentence' ? line?.text : trigger.dataset.term;
+  const item = await api(`/api/tracks/${state.track.id}/knowledge`, {
+    method: 'POST',
+    body: JSON.stringify({ term, type, lineIndex }),
+  });
+  if (!state.track.knowledgeItems.some((entry) => entry.id === item.id)) state.track.knowledgeItems.push(item);
+  return item;
+}
+
 async function switchView(view, requestedTab) {
   state.view = view;
   state.homeMode = 'library';
@@ -572,6 +744,8 @@ document.addEventListener('click', async (event) => {
 
   const tab = event.target.closest('[data-my-tab]');
   if (tab) { state.myTab = tab.dataset.myTab; render(); return; }
+  const collectionFilter = event.target.closest('[data-collection-filter]');
+  if (collectionFilter) { state.collectionFilter = collectionFilter.dataset.collectionFilter; render(); return; }
   const filter = event.target.closest('[data-category-filter]');
   if (filter) { state.categoryFilter = filter.dataset.categoryFilter; render(); return; }
 
@@ -593,6 +767,9 @@ document.addEventListener('click', async (event) => {
       return;
     }
     if (action === 'close-modal') return closeModal();
+    if (action === 'speak') { speakTerm(trigger.dataset.term, trigger.dataset.locale || 'en-US', trigger.dataset.rate || 0.9); return; }
+    if (action === 'toggle-play') { await togglePlayback(); return; }
+    if (action === 'seek-line') { await seekToLyric(trigger.dataset.ms); return; }
     if (action === 'theme') return openThemeModal();
     if (action === 'import') return openImportModal(trigger.dataset.categoryId);
     if (action === 'add-category') return openCategoryModal();
@@ -609,7 +786,7 @@ document.addEventListener('click', async (event) => {
     if (action === 'load-demo') return openConfirm({ title: '载入功能演示？', description: '这是一首原创占位歌曲，会清楚标记为“非网易云数据”，仅用于体验歌词点击、收藏和 5 题通关。', confirmLabel: '载入明确演示', onConfirm: async () => { await api('/api/demo', { method: 'POST' }); await refreshBootstrap(); toast('已载入明确标记的功能演示'); } });
     if (action === 'open-playlist') { setLoading('正在打开歌单…'); state.playlist = await api(`/api/playlists/${id}`); state.homeMode = 'playlist'; return render(); }
     if (action === 'back-home') { state.homeMode = 'library'; state.playlist = null; return render(); }
-    if (action === 'open-track') { setLoading('正在展开歌词…'); state.track = await api(`/api/tracks/${id}`); state.homeMode = 'lyrics'; return render(); }
+    if (action === 'open-track') { setLoading('正在展开歌词…'); state.track = await api(`/api/tracks/${id}`); state.playback = { trackId: id, audioUrl: '', embedUrl: '', webUrl: '', currentTime: 0, duration: state.track.duration_ms / 1000 || 0, playing: false, error: '' }; state.homeMode = 'lyrics'; return render(); }
     if (action === 'sync-lyrics') {
       trigger.disabled = true;
       trigger.textContent = '正在同步…';
@@ -619,14 +796,49 @@ document.addEventListener('click', async (event) => {
       toast(`已同步 ${result.lyricCount} 句歌词，生成 ${result.knowledgeCount} 个学习点`);
       return;
     }
-    if (action === 'back-playlist') { state.homeMode = 'playlist'; state.track = null; return render(); }
-    if (action === 'knowledge') return openKnowledge(state.track.knowledgeItems.find((item) => item.id === id));
+    if (action === 'back-playlist') { audioElement?.pause(); state.homeMode = 'playlist'; state.track = null; return render(); }
+    if (action === 'knowledge') { const item = await api(`/api/knowledge/${id}`); return openKnowledge(item); }
+    if (action === 'lookup-term') {
+      trigger.disabled = true;
+      const item = await ensureKnowledge(trigger);
+      trigger.disabled = false;
+      trigger.dataset.action = 'knowledge';
+      trigger.dataset.id = item.id;
+      trigger.classList.add('learned');
+      delete trigger.dataset.term;
+      delete trigger.dataset.type;
+      return openKnowledge(item);
+    }
+    if (action === 'save-sentence') {
+      trigger.disabled = true;
+      const item = await ensureKnowledge(trigger, 'sentence');
+      if (!item.is_favorite) await api(`/api/favorites/${item.id}`, { method: 'POST' });
+      item.is_favorite = 1;
+      const stored = state.track.knowledgeItems.find((entry) => entry.id === item.id);
+      if (stored) stored.is_favorite = 1;
+      trigger.disabled = false;
+      trigger.dataset.id = item.id;
+      trigger.classList.add('saved');
+      trigger.textContent = '已收藏';
+      toast('整句已收藏到“我的 → 句子”');
+      return;
+    }
     if (action === 'favorite') {
       const enabled = trigger.dataset.enabled === 'true';
       await api(`/api/favorites/${id}`, { method: enabled ? 'POST' : 'DELETE' });
       const item = state.track?.knowledgeItems.find((entry) => entry.id === id);
       if (item) item.is_favorite = enabled ? 1 : 0;
-      closeModal(); toast(enabled ? '已收藏到“我的”' : '已取消收藏');
+      const refreshed = await api(`/api/knowledge/${id}`);
+      openKnowledge(refreshed); toast(enabled ? `已收藏到“我的 → ${knowledgeLabel(refreshed)}”` : '已取消收藏');
+      return;
+    }
+    if (action === 'checkin') {
+      const enabled = trigger.dataset.enabled === 'true';
+      await api(`/api/checkins/${id}`, { method: enabled ? 'POST' : 'DELETE' });
+      const item = state.track?.knowledgeItems.find((entry) => entry.id === id);
+      if (item) item.checked_in_today = enabled ? 1 : 0;
+      const refreshed = await api(`/api/knowledge/${id}`);
+      openKnowledge(refreshed); toast(enabled ? '今日学习打卡完成' : '已取消今日打卡');
       return;
     }
     if (action === 'practice-item' || action === 'open-exercise') {
@@ -649,6 +861,10 @@ document.addEventListener('click', async (event) => {
     if (action === 'resolve-wrong') { await api(`/api/wrong-questions/${id}/resolve`, { method: 'POST' }); await refreshBootstrap(); await loadCollections(); render(); toast('已从待复习错题中移除'); return; }
     if (action === 'edit-profile') return openProfileModal();
   } catch (error) {
+    if (action === 'toggle-play' || action === 'seek-line') {
+      state.playback = { ...state.playback, playing: false, audioUrl: '', error: error.message };
+      render();
+    }
     toast(error.message, 'error');
   }
 });
@@ -685,7 +901,7 @@ document.addEventListener('keydown', async (event) => {
   if (track && (event.key === 'Enter' || event.key === ' ')) {
     event.preventDefault(); track.querySelector('[data-action="open-track"]')?.click();
     if (!track.querySelector('[data-action="open-track"]')) {
-      try { setLoading('正在展开歌词…'); state.track = await api(`/api/tracks/${track.dataset.id}`); state.homeMode = 'lyrics'; render(); } catch (error) { toast(error.message, 'error'); }
+      try { setLoading('正在展开歌词…'); state.track = await api(`/api/tracks/${track.dataset.id}`); state.playback = { trackId: Number(track.dataset.id), audioUrl: '', embedUrl: '', webUrl: '', currentTime: 0, duration: state.track.duration_ms / 1000 || 0, playing: false, error: '' }; state.homeMode = 'lyrics'; render(); } catch (error) { toast(error.message, 'error'); }
     }
   }
 });
@@ -702,3 +918,4 @@ document.addEventListener('keydown', async (event) => {
     app.innerHTML = `<section class="loading-state"><div class="logo-sticker">下班<br>说</div><h2>后端还没有启动</h2><p>${escapeHtml(error.message)}</p><p><code>npm start</code> 后刷新此页面。</p></section>`;
   }
 })();
+

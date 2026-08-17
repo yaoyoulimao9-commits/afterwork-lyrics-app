@@ -31,6 +31,23 @@ const GLOSSARY = [
   { type: 'word', term: 'lie', phonetic: '/laɪ/', definition: '说谎；躺', usage: 'lie to somebody 表示对某人说谎；lie down 表示躺下。', collocations: ['lie to someone', 'lie down'], workExample: 'Never lie to a client about the delivery date.' },
 ];
 
+const CURATED_PARTS_OF_SPEECH = {
+  without: 'preposition',
+  alone: 'adverb',
+  forever: 'adverb',
+  tonight: 'adverb',
+  tomorrow: 'adverb',
+  meaning: 'noun',
+  fire: 'noun',
+  change: 'verb',
+  wish: 'verb',
+};
+
+function curatedPartOfSpeech(entry) {
+  if (entry.type === 'phrase') return 'phrase';
+  return CURATED_PARTS_OF_SPEECH[entry.term.toLowerCase()] || 'verb';
+}
+
 function timestampToMs(minutes, seconds, fraction = '') {
   const padded = `${fraction}00`.slice(0, 3);
   return Number(minutes) * 60000 + Number(seconds) * 1000 + Number(padded);
@@ -82,6 +99,8 @@ function buildKnowledge(lyrics, maxItems = 16) {
         phonetic: entry.phonetic || '',
         example: line.text,
         sourceLineIndex: line.lineIndex,
+        partOfSpeech: curatedPartOfSpeech(entry),
+        source: 'curated',
       });
       used.add(key);
       if (output.length >= maxItems) return output;
@@ -97,3 +116,4 @@ function createLearningContent(payload) {
 }
 
 module.exports = { parseLrc, buildKnowledge, createLearningContent };
+

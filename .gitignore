@@ -1,7 +1,10 @@
 node_modules/
 data/*.sqlite
 data/*.sqlite-*
+data/ecdict.csv
+data/ecdict.csv.partial
 .env
 .secrets/
 *.log
 .artifacts/
+

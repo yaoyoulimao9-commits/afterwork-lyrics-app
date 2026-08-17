@@ -35,6 +35,12 @@ function sessionDigest(token) {
   return createHash('sha256').update(String(token)).digest('hex');
 }
 
+function dateKey(date = new Date()) {
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit',
+  }).format(date);
+}
+
 function createDatabase(dbPath) {
   fs.mkdirSync(path.dirname(dbPath), { recursive: true });
   const db = new DatabaseSync(dbPath);
@@ -83,6 +89,7 @@ function createDatabase(dbPath) {
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       playlist_id INTEGER NOT NULL REFERENCES playlists(id) ON DELETE CASCADE,
       source_track_id TEXT NOT NULL,
+      source_original_id TEXT NOT NULL DEFAULT '',
       title TEXT NOT NULL,
       artist TEXT NOT NULL DEFAULT '',
       duration_ms INTEGER NOT NULL DEFAULT 0,
@@ -111,7 +118,9 @@ function createDatabase(dbPath) {
       usage TEXT NOT NULL DEFAULT '',
       collocations_json TEXT NOT NULL DEFAULT '[]',
       example TEXT NOT NULL DEFAULT '',
-      source_line_index INTEGER NOT NULL DEFAULT 0
+      source_line_index INTEGER NOT NULL DEFAULT 0,
+      part_of_speech TEXT NOT NULL DEFAULT 'other',
+      definition_source TEXT NOT NULL DEFAULT 'curated'
     );
 
     CREATE TABLE IF NOT EXISTS favorites (
@@ -120,6 +129,15 @@ function createDatabase(dbPath) {
       item_id INTEGER NOT NULL REFERENCES knowledge_items(id) ON DELETE CASCADE,
       created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
       UNIQUE(user_id, item_id)
+    );
+
+    CREATE TABLE IF NOT EXISTS learning_checkins (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      item_id INTEGER NOT NULL REFERENCES knowledge_items(id) ON DELETE CASCADE,
+      checkin_date TEXT NOT NULL,
+      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      UNIQUE(user_id, item_id, checkin_date)
     );
 
     CREATE TABLE IF NOT EXISTS exercise_questions (
@@ -175,6 +193,24 @@ function createDatabase(dbPath) {
   const userColumns = new Set(db.prepare('PRAGMA table_info(users)').all().map((column) => column.name));
   if (!userColumns.has('password_hash')) db.exec("ALTER TABLE users ADD COLUMN password_hash TEXT NOT NULL DEFAULT ''");
   if (!userColumns.has('password_salt')) db.exec("ALTER TABLE users ADD COLUMN password_salt TEXT NOT NULL DEFAULT ''");
+  const trackColumns = new Set(db.prepare('PRAGMA table_info(tracks)').all().map((column) => column.name));
+  if (!trackColumns.has('source_original_id')) db.exec("ALTER TABLE tracks ADD COLUMN source_original_id TEXT NOT NULL DEFAULT ''");
+  const knowledgeColumns = new Set(db.prepare('PRAGMA table_info(knowledge_items)').all().map((column) => column.name));
+  if (!knowledgeColumns.has('part_of_speech')) db.exec("ALTER TABLE knowledge_items ADD COLUMN part_of_speech TEXT NOT NULL DEFAULT 'other'");
+  if (!knowledgeColumns.has('definition_source')) db.exec("ALTER TABLE knowledge_items ADD COLUMN definition_source TEXT NOT NULL DEFAULT 'curated'");
+  db.exec(`
+    UPDATE knowledge_items SET part_of_speech = 'phrase'
+    WHERE type = 'phrase' AND part_of_speech = 'other';
+    UPDATE knowledge_items SET part_of_speech = 'preposition'
+    WHERE type = 'word' AND part_of_speech = 'other' AND lower(term) IN ('without');
+    UPDATE knowledge_items SET part_of_speech = 'adverb'
+    WHERE type = 'word' AND part_of_speech = 'other' AND lower(term) IN ('alone', 'forever', 'tonight', 'tomorrow');
+    UPDATE knowledge_items SET part_of_speech = 'noun'
+    WHERE type = 'word' AND part_of_speech = 'other' AND lower(term) IN ('meaning', 'fire', 'change', 'wish');
+    UPDATE knowledge_items SET part_of_speech = 'verb'
+    WHERE type = 'word' AND part_of_speech = 'other'
+      AND lower(term) IN ('fading', 'regret', 'wish', 'drown', 'believe', 'remember', 'change', 'lie');
+  `);
   db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email_unique ON users(lower(email)) WHERE email <> ''");
 
   const userCount = db.prepare('SELECT COUNT(*) AS count FROM users').get().count;
@@ -292,7 +328,8 @@ function createDatabase(dbPath) {
     const favoriteCount = db.prepare('SELECT COUNT(*) AS count FROM favorites WHERE user_id = ?').get(USER_ID).count;
     const wrongCount = db.prepare('SELECT COUNT(*) AS count FROM wrong_questions WHERE user_id = ? AND resolved = 0').get(USER_ID).count;
     const passedCount = db.prepare('SELECT COUNT(*) AS count FROM item_progress WHERE user_id = ? AND passed = 1').get(USER_ID).count;
-    return { playlistCount, favoriteCount, wrongCount, passedCount };
+    const todayCheckins = db.prepare('SELECT COUNT(*) AS count FROM learning_checkins WHERE user_id = ? AND checkin_date = ?').get(USER_ID, dateKey()).count;
+    return { playlistCount, favoriteCount, wrongCount, passedCount, todayCheckins };
   }
 
   function getCategories() {
@@ -409,20 +446,23 @@ function createDatabase(dbPath) {
       String(line.translation || '').trim(),
     ));
     const itemStmt = db.prepare(`
-      INSERT INTO knowledge_items (track_id, type, term, phonetic, definition, usage, collocations_json, example, source_line_index)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO knowledge_items
+        (track_id, type, term, phonetic, definition, usage, collocations_json, example, source_line_index, part_of_speech, definition_source)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     knowledgeItems.forEach((item) => {
       const itemId = Number(itemStmt.run(
         trackId,
         item.type === 'phrase' ? 'phrase' : 'word',
-        cleanName(item.term),
+        String(item.term || '').trim().slice(0, 240),
         String(item.phonetic || ''),
         String(item.definition || ''),
         String(item.usage || ''),
         JSON.stringify(item.collocations || []),
         String(item.example || ''),
         Number(item.sourceLineIndex ?? item.line ?? 0),
+        String(item.partOfSpeech || (item.type === 'phrase' ? 'phrase' : 'other')),
+        String(item.source || 'curated'),
       ).lastInsertRowid);
       addQuestions(itemId, item);
     });
@@ -448,8 +488,8 @@ function createDatabase(dbPath) {
       `).run(USER_ID, categoryId, source, String(payload.id), cleanName(payload.name, '网易云歌单'), payload.coverUrl || '', payload.tracks.length, sourceUrl || '');
       const playlistId = Number(insertPlaylist.lastInsertRowid);
       const trackStmt = db.prepare(`
-        INSERT INTO tracks (playlist_id, source_track_id, title, artist, duration_ms, cover_url, language, sort_order)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO tracks (playlist_id, source_track_id, source_original_id, title, artist, duration_ms, cover_url, language, sort_order)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
       `);
       let lyricCount = 0;
       let knowledgeCount = 0;
@@ -457,6 +497,7 @@ function createDatabase(dbPath) {
         const trackId = Number(trackStmt.run(
           playlistId,
           String(track.id),
+          String(track.originalId || ''),
           cleanName(track.title, `歌曲 ${index + 1}`),
           cleanName(track.artist, '未知歌手'),
           Number(track.durationMs || 0),
@@ -483,7 +524,7 @@ function createDatabase(dbPath) {
 
   function getTrackSyncTarget(id) {
     const target = db.prepare(`
-      SELECT t.id, t.source_track_id, t.title, p.source
+      SELECT t.id, t.source_track_id, t.source_original_id, t.title, p.source
       FROM tracks t JOIN playlists p ON p.id = t.playlist_id
       WHERE t.id = ? AND p.user_id = ?
     `).get(id, USER_ID);
@@ -583,32 +624,33 @@ function createDatabase(dbPath) {
 
       const items = [
         {
-          type: 'word', term: 'fading', phonetic: '/ˈfeɪdɪŋ/', definition: '逐渐变暗；逐渐消失',
+          type: 'word', partOfSpeech: 'verb', term: 'fading', phonetic: '/ˈfeɪdɪŋ/', definition: '逐渐变暗；逐渐消失',
           usage: 'fade 是逐渐变弱、褪色或消失；这里描述灯光慢慢暗下去。', collocations: ['fade away', 'fading light'],
           example: 'The office lights are fading one by one.', workExample: 'The initial excitement is fading, so let’s reset the goal.', line: 0,
         },
         {
-          type: 'phrase', term: 'on my way', phonetic: '', definition: '在路上；正在前往',
+          type: 'phrase', partOfSpeech: 'phrase', term: 'on my way', phonetic: '', definition: '在路上；正在前往',
           usage: '既可表示正在去某处，也可表示事情正在推进。', collocations: ['be on my way', 'on the way to work'],
           example: 'I am still on my way.', workExample: 'I’m on my way to the client meeting.', line: 1,
         },
         {
-          type: 'phrase', term: 'no rush', phonetic: '', definition: '不用急；慢慢来',
+          type: 'phrase', partOfSpeech: 'phrase', term: 'no rush', phonetic: '', definition: '不用急；慢慢来',
           usage: '口语中用来告诉对方时间不紧，语气友好。', collocations: ['There is no rush.', 'No rush at all.'],
           example: 'There is no rush; take your time.', workExample: 'No rush—send me the draft tomorrow morning.', line: 2,
         },
         {
-          type: 'phrase', term: 'make up my mind', phonetic: '', definition: '下定决心；作出决定',
+          type: 'phrase', partOfSpeech: 'phrase', term: 'make up my mind', phonetic: '', definition: '下定决心；作出决定',
           usage: 'make up one’s mind 后可接 to do something。', collocations: ['make up your mind', 'make up my mind to do'],
           example: 'I will make up my mind before morning.', workExample: 'I made up my mind to accept the offer.', line: 3,
         },
       ];
       const itemStmt = db.prepare(`
-        INSERT INTO knowledge_items (track_id, type, term, phonetic, definition, usage, collocations_json, example, source_line_index)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO knowledge_items
+          (track_id, type, term, phonetic, definition, usage, collocations_json, example, source_line_index, part_of_speech, definition_source)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'curated')
       `);
       items.forEach((item) => {
-        const itemId = Number(itemStmt.run(trackId, item.type, item.term, item.phonetic, item.definition, item.usage, JSON.stringify(item.collocations), item.example, item.line).lastInsertRowid);
+        const itemId = Number(itemStmt.run(trackId, item.type, item.term, item.phonetic, item.definition, item.usage, JSON.stringify(item.collocations), item.example, item.line, item.partOfSpeech).lastInsertRowid);
         addQuestions(itemId, item);
       });
       db.exec('COMMIT');
@@ -641,15 +683,87 @@ function createDatabase(dbPath) {
     const lyrics = db.prepare('SELECT * FROM lyrics WHERE track_id = ? ORDER BY line_index').all(id);
     const items = db.prepare(`
       SELECT k.*, CASE WHEN f.id IS NULL THEN 0 ELSE 1 END AS is_favorite,
+        CASE WHEN ci.id IS NULL THEN 0 ELSE 1 END AS checked_in_today,
+        (SELECT COUNT(*) FROM learning_checkins lc WHERE lc.user_id = ? AND lc.item_id = k.id) AS checkin_count,
         COALESCE(ip.answered_count, 0) AS answered_count,
         COALESCE(ip.correct_count, 0) AS correct_count,
         COALESCE(ip.passed, 0) AS passed
       FROM knowledge_items k
       LEFT JOIN favorites f ON f.item_id = k.id AND f.user_id = ?
+      LEFT JOIN learning_checkins ci ON ci.item_id = k.id AND ci.user_id = ? AND ci.checkin_date = ?
       LEFT JOIN item_progress ip ON ip.item_id = k.id AND ip.user_id = ?
       WHERE k.track_id = ? ORDER BY k.source_line_index, k.id
-    `).all(USER_ID, USER_ID, id).map((item) => ({ ...item, collocations: json(item.collocations_json) }));
+    `).all(USER_ID, USER_ID, USER_ID, dateKey(), USER_ID, id).map((item) => ({ ...item, collocations: json(item.collocations_json) }));
     return { ...track, lyrics, knowledgeItems: items };
+  }
+
+  function getKnowledgeItem(itemId) {
+    const item = db.prepare(`
+      SELECT k.*, CASE WHEN f.id IS NULL THEN 0 ELSE 1 END AS is_favorite,
+        CASE WHEN ci.id IS NULL THEN 0 ELSE 1 END AS checked_in_today,
+        (SELECT COUNT(*) FROM learning_checkins lc WHERE lc.user_id = ? AND lc.item_id = k.id) AS checkin_count,
+        COALESCE(ip.answered_count, 0) AS answered_count,
+        COALESCE(ip.correct_count, 0) AS correct_count,
+        COALESCE(ip.passed, 0) AS passed
+      FROM knowledge_items k
+      JOIN tracks t ON t.id = k.track_id JOIN playlists p ON p.id = t.playlist_id
+      LEFT JOIN favorites f ON f.item_id = k.id AND f.user_id = ?
+      LEFT JOIN learning_checkins ci ON ci.item_id = k.id AND ci.user_id = ? AND ci.checkin_date = ?
+      LEFT JOIN item_progress ip ON ip.item_id = k.id AND ip.user_id = ?
+      WHERE k.id = ? AND p.user_id = ?
+    `).get(USER_ID, USER_ID, USER_ID, dateKey(), USER_ID, itemId, USER_ID);
+    if (!item) throw appError('知识点不存在', 'NOT_FOUND', 404);
+    return { ...item, collocations: json(item.collocations_json) };
+  }
+
+  function createKnowledgeItem(trackId, item, requestedLineIndex) {
+    const track = db.prepare(`
+      SELECT t.id FROM tracks t JOIN playlists p ON p.id = t.playlist_id WHERE t.id = ? AND p.user_id = ?
+    `).get(trackId, USER_ID);
+    if (!track) throw appError('歌曲不存在', 'NOT_FOUND', 404);
+    const lineIndex = Number(requestedLineIndex ?? item.sourceLineIndex ?? 0);
+    const line = db.prepare('SELECT * FROM lyrics WHERE track_id = ? AND line_index = ?').get(trackId, lineIndex);
+    if (!line) throw appError('歌词行不存在', 'LYRIC_LINE_NOT_FOUND', 404);
+    const sentence = item.partOfSpeech === 'sentence';
+    const term = (sentence ? line.text : String(item.term || '').trim()).slice(0, 240);
+    if (!term) throw appError('学习内容不能为空', 'INVALID_TERM');
+    if (!sentence && !line.text.toLowerCase().replace(/[’‘]/g, "'").includes(term.toLowerCase().replace(/[’‘]/g, "'"))) {
+      throw appError('该单词或短语不在当前歌词中', 'TERM_NOT_IN_LYRIC');
+    }
+    const existing = db.prepare(`
+      SELECT id FROM knowledge_items
+      WHERE track_id = ? AND source_line_index = ? AND lower(term) = lower(?) AND type = ?
+      LIMIT 1
+    `).get(trackId, lineIndex, term, item.type === 'phrase' ? 'phrase' : 'word');
+    if (existing) return getKnowledgeItem(existing.id);
+    const result = db.prepare(`
+      INSERT INTO knowledge_items
+        (track_id, type, term, phonetic, definition, usage, collocations_json, example, source_line_index, part_of_speech, definition_source)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      trackId,
+      item.type === 'phrase' ? 'phrase' : 'word',
+      term,
+      String(item.phonetic || ''),
+      String(item.definition || ''),
+      String(item.usage || ''),
+      JSON.stringify(item.collocations || []),
+      String(item.example || line.text),
+      lineIndex,
+      String(item.partOfSpeech || (item.type === 'phrase' ? 'phrase' : 'other')),
+      String(item.source || 'lyric-context'),
+    );
+    const itemId = Number(result.lastInsertRowid);
+    addQuestions(itemId, { ...item, term, example: item.example || line.text });
+    return getKnowledgeItem(itemId);
+  }
+
+  function updateTrackOriginalId(id, originalId) {
+    const target = getTrackSyncTarget(id);
+    const value = String(originalId || '').trim();
+    if (!/^\d{5,}$/.test(value)) throw appError('没有找到可播放的网易云歌曲 ID', 'PLAYBACK_ID_UNAVAILABLE', 422);
+    db.prepare('UPDATE tracks SET source_original_id = ? WHERE id = ?').run(value, target.id);
+    return { ...target, source_original_id: value };
   }
 
   function toggleFavorite(itemId, enabled) {
@@ -663,9 +777,25 @@ function createDatabase(dbPath) {
     return { itemId, favorite: Boolean(enabled) };
   }
 
+  function toggleCheckin(itemId, enabled) {
+    getKnowledgeItem(itemId);
+    const today = dateKey();
+    if (enabled) db.prepare('INSERT OR IGNORE INTO learning_checkins (user_id, item_id, checkin_date) VALUES (?, ?, ?)').run(USER_ID, itemId, today);
+    else db.prepare('DELETE FROM learning_checkins WHERE user_id = ? AND item_id = ? AND checkin_date = ?').run(USER_ID, itemId, today);
+    const dates = db.prepare('SELECT DISTINCT checkin_date FROM learning_checkins WHERE user_id = ? ORDER BY checkin_date DESC').all(USER_ID).map((row) => row.checkin_date);
+    let streak = 0;
+    for (let offset = 0; offset < dates.length + 1; offset += 1) {
+      const expected = dateKey(new Date(Date.now() - offset * 86400000));
+      if (dates.includes(expected)) streak += 1;
+      else break;
+    }
+    db.prepare('UPDATE users SET streak_days = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(streak, USER_ID);
+    return { itemId, checkedIn: Boolean(enabled), checkinDate: today, streakDays: streak };
+  }
+
   function getExerciseQueue() {
     return db.prepare(`
-      SELECT k.id, k.term, k.type, k.definition, t.title AS track_title, p.name AS playlist_name,
+      SELECT k.id, k.term, k.type, k.part_of_speech, k.definition, t.title AS track_title, p.name AS playlist_name,
         COALESCE(ip.answered_count, 0) AS answered_count,
         COALESCE(ip.correct_count, 0) AS correct_count,
         COALESCE(ip.passed, 0) AS passed,
@@ -779,10 +909,15 @@ function createDatabase(dbPath) {
 
   function getCollections() {
     const favorites = db.prepare(`
-      SELECT k.id, k.term, k.type, k.definition, k.usage, k.example, t.title AS track_title, p.name AS playlist_name, f.created_at
+      SELECT k.id, k.term, k.type, k.phonetic, k.part_of_speech, k.definition, k.usage, k.example,
+        t.title AS track_title, p.name AS playlist_name, f.created_at,
+        CASE WHEN ci.id IS NULL THEN 0 ELSE 1 END AS checked_in_today,
+        (SELECT COUNT(*) FROM learning_checkins lc WHERE lc.user_id = ? AND lc.item_id = k.id) AS checkin_count
       FROM favorites f JOIN knowledge_items k ON k.id = f.item_id JOIN tracks t ON t.id = k.track_id
-      JOIN playlists p ON p.id = t.playlist_id WHERE f.user_id = ? ORDER BY f.created_at DESC
-    `).all(USER_ID);
+      JOIN playlists p ON p.id = t.playlist_id
+      LEFT JOIN learning_checkins ci ON ci.item_id = k.id AND ci.user_id = ? AND ci.checkin_date = ?
+      WHERE f.user_id = ? ORDER BY f.created_at DESC
+    `).all(USER_ID, USER_ID, dateKey(), USER_ID);
     const wrong = db.prepare(`
       SELECT w.question_id, w.wrong_count, w.last_answer_index, w.updated_at,
         q.prompt, q.options_json, q.correct_index, q.explanation, k.id AS item_id, k.term, k.type
@@ -792,8 +927,10 @@ function createDatabase(dbPath) {
     `).all(USER_ID).map((row) => ({ ...row, options: json(row.options_json) }));
     return {
       user: safeUser(USER_ID),
+      favorites,
       words: favorites.filter((item) => item.type === 'word'),
-      phrases: favorites.filter((item) => item.type === 'phrase'),
+      phrases: favorites.filter((item) => item.part_of_speech === 'phrase'),
+      sentences: favorites.filter((item) => item.part_of_speech === 'sentence'),
       wrong,
       stats: getStats(),
     };
@@ -818,9 +955,13 @@ function createDatabase(dbPath) {
     seedDemo: (userId) => asUser(userId, seedDemo),
     getPlaylist: (userId, id) => asUser(userId, getPlaylist, id),
     getTrack: (userId, id) => asUser(userId, getTrack, id),
+    getKnowledgeItem: (userId, itemId) => asUser(userId, getKnowledgeItem, itemId),
+    createKnowledgeItem: (userId, trackId, item, lineIndex) => asUser(userId, createKnowledgeItem, trackId, item, lineIndex),
     getTrackSyncTarget: (userId, id) => asUser(userId, getTrackSyncTarget, id),
+    updateTrackOriginalId: (userId, id, originalId) => asUser(userId, updateTrackOriginalId, id, originalId),
     saveTrackLearning: (userId, id, learning) => asUser(userId, saveTrackLearning, id, learning),
     toggleFavorite: (userId, itemId, enabled) => asUser(userId, toggleFavorite, itemId, enabled),
+    toggleCheckin: (userId, itemId, enabled) => asUser(userId, toggleCheckin, itemId, enabled),
     getExerciseQueue: (userId) => asUser(userId, getExerciseQueue),
     getExercise: (userId, itemId) => asUser(userId, getExercise, itemId),
     answerQuestion: (userId, questionId, selectedIndex) => asUser(userId, answerQuestion, questionId, selectedIndex),
@@ -831,3 +972,4 @@ function createDatabase(dbPath) {
 }
 
 module.exports = { createDatabase };
+

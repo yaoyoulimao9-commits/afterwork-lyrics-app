@@ -261,6 +261,29 @@ function createNeteaseConnector() {
     );
   }
 
+  async function resolvePlayback(encryptedId, knownOriginalId = '') {
+    assertReady();
+    const encrypted = String(encryptedId || '').trim();
+    const known = String(knownOriginalId || '').trim();
+    if (/^\d{5,}$/.test(known)) return { encryptedId: encrypted, originalId: known };
+    if (/^\d{5,}$/.test(encrypted)) return { encryptedId: encrypted, originalId: encrypted };
+    const playlists = await getLibraryPlaylists();
+    for (const playlist of playlists) {
+      if (!playlist?.id) continue;
+      try {
+        const payload = await runJson(['playlist', 'tracks', '--playlistId', String(playlist.id), '--limit', '500', '--offset', '0', '--output', 'json']);
+        const tracks = pickTrackArray(payload);
+        const index = tracks.findIndex((track) => String(track.id || track.songId || track.song_id) === encrypted);
+        if (index < 0) continue;
+        const track = normalizeTrack(tracks[index], index);
+        if (/^\d{5,}$/.test(track.originalId)) return { encryptedId: track.id, originalId: track.originalId };
+      } catch (error) {
+        if (error.code === 'NCM_LOGIN_REQUIRED' || error.code === 'NCM_NOT_CONFIGURED') throw error;
+      }
+    }
+    throw connectorError('没有找到这首歌的网页播放标识，请重新导入歌单后再试', 'NCM_PLAYBACK_ID_UNAVAILABLE', 422);
+  }
+
   async function attachLyrics(tracks) {
     const limit = Math.max(0, Math.min(Number(process.env.NCM_AUTO_LYRIC_LIMIT || 20), tracks.length));
     const selected = tracks.slice(0, limit);
@@ -332,7 +355,8 @@ function createNeteaseConnector() {
     };
   }
 
-  return { status, importPlaylist, importSong, getLyric, extractPlaylistId, extractSongId };
+  return { status, importPlaylist, importSong, getLyric, resolvePlayback, extractPlaylistId, extractSongId };
 }
 
 module.exports = { createNeteaseConnector, extractPlaylistId, extractSongId };
+
