@@ -25,6 +25,12 @@ const DB_PATH = process.env.APP_DATA_PATH || path.join(PROJECT_DIR, 'data', 'aft
 const PORT = Number(process.env.APP_PORT || 4173);
 const HOST = process.env.APP_HOST || '127.0.0.1';
 const REGISTRATION_ENABLED = String(process.env.ALLOW_REGISTRATION ?? 'true').toLowerCase() !== 'false';
+const CORS_ORIGINS = new Set([
+  'capacitor://localhost',
+  'https://localhost',
+  'http://localhost',
+  ...String(process.env.APP_CORS_ORIGINS || '').split(',').map((value) => value.trim()).filter(Boolean),
+]);
 
 const db = createDatabase(DB_PATH);
 const netease = createNeteaseConnector();
@@ -70,6 +76,16 @@ function parseCookies(req) {
   }, {});
 }
 
+function sessionToken(req) {
+  const authorization = String(req.headers.authorization || '');
+  const bearer = authorization.match(/^Bearer\s+(.+)$/i)?.[1]?.trim();
+  return bearer || parseCookies(req).aw_session || '';
+}
+
+function isCapacitorClient(req) {
+  return String(req.headers['x-afterwork-client'] || '').toLowerCase() === 'capacitor';
+}
+
 function sessionCookie(token, req, maxAge = 30 * 24 * 60 * 60) {
   const forwardedProto = String(req.headers['x-forwarded-proto'] || '').toLowerCase();
   const secure = forwardedProto === 'https' ? '; Secure' : '';
@@ -77,7 +93,10 @@ function sessionCookie(token, req, maxAge = 30 * 24 * 60 * 60) {
 }
 
 function sendSession(res, req, user, token, status = 200) {
-  const body = JSON.stringify({ ok: true, data: { user } });
+  const body = JSON.stringify({
+    ok: true,
+    data: { user, ...(isCapacitorClient(req) ? { sessionToken: token } : {}) },
+  });
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
     'Content-Length': Buffer.byteLength(body),
@@ -131,7 +150,7 @@ async function handleApi(req, res, url) {
   }
 
   if (method === 'GET' && pathname === '/api/auth/status') {
-    const user = db.getUserBySession(parseCookies(req).aw_session);
+    const user = db.getUserBySession(sessionToken(req));
     return success(res, { authenticated: Boolean(user), user, registrationEnabled: REGISTRATION_ENABLED });
   }
 
@@ -151,7 +170,7 @@ async function handleApi(req, res, url) {
   }
 
   if (method === 'POST' && pathname === '/api/auth/logout') {
-    db.deleteSession(parseCookies(req).aw_session);
+    db.deleteSession(sessionToken(req));
     const body = JSON.stringify({ ok: true, data: { loggedOut: true } });
     res.writeHead(200, {
       'Content-Type': 'application/json; charset=utf-8',
@@ -163,7 +182,7 @@ async function handleApi(req, res, url) {
     return;
   }
 
-  const user = db.getUserBySession(parseCookies(req).aw_session);
+  const user = db.getUserBySession(sessionToken(req));
   if (!user) return sendJson(res, 401, { ok: false, error: { code: 'AUTH_REQUIRED', message: '请先登录后继续' } });
   const userId = user.id;
 
@@ -310,6 +329,19 @@ function serveStatic(res, pathname) {
 const server = http.createServer(async (req, res) => {
   try {
     const url = new URL(req.url || '/', `http://${req.headers.host || `${HOST}:${PORT}`}`);
+    const origin = String(req.headers.origin || '');
+    if (CORS_ORIGINS.has(origin)) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Access-Control-Allow-Credentials', 'true');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Afterwork-Client');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, DELETE, OPTIONS');
+      res.setHeader('Vary', 'Origin');
+    }
+    if (req.method === 'OPTIONS' && url.pathname.startsWith('/api/')) {
+      res.writeHead(CORS_ORIGINS.has(origin) ? 204 : 403);
+      res.end();
+      return;
+    }
     if (url.pathname.startsWith('/api/')) return await handleApi(req, res, url);
     return serveStatic(res, url.pathname);
   } catch (error) {
@@ -329,7 +361,7 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(PORT, HOST, () => {
-  console.log(`下班说 v4 已启动：http://${HOST}:${PORT}`);
+  console.log(`下班说 v5 已启动：http://${HOST}:${PORT}`);
   console.log(`数据库：${DB_PATH}`);
 });
 
@@ -343,4 +375,3 @@ function shutdown() {
 
 process.on('SIGINT', shutdown);
 process.on('SIGTERM', shutdown);
-

@@ -7,4 +7,3 @@ data/ecdict.csv.partial
 .secrets/
 *.log
 .artifacts/
-

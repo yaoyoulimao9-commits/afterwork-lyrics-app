@@ -1,0 +1,33 @@
+{
+  "appId": "com.afterwork.english",
+  "appName": "下班说",
+  "webDir": "public",
+  "backgroundColor": "#0f1e34",
+  "loggingBehavior": "debug",
+  "server": {
+    "androidScheme": "https"
+  },
+  "android": {
+    "allowMixedContent": false,
+    "backgroundColor": "#0f1e34"
+  },
+  "ios": {
+    "backgroundColor": "#0f1e34",
+    "contentInset": "automatic"
+  },
+  "plugins": {
+    "CapacitorHttp": {
+      "enabled": true
+    },
+    "SplashScreen": {
+      "launchAutoHide": true,
+      "launchShowDuration": 900,
+      "backgroundColor": "#0f1e34",
+      "showSpinner": false
+    },
+    "StatusBar": {
+      "style": "DARK",
+      "backgroundColor": "#0f1e34"
+    }
+  }
+}

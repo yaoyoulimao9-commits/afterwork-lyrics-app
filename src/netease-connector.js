@@ -359,4 +359,3 @@ function createNeteaseConnector() {
 }
 
 module.exports = { createNeteaseConnector, extractPlaylistId, extractSongId };
-

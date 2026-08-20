@@ -1,20 +1,40 @@
 {
   "name": "afterwork-lyrics-app",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "private": true,
   "description": "下班说：歌单驱动的英语歌词学习全栈应用",
   "type": "commonjs",
   "scripts": {
     "start": "node server.js",
-    "check": "node --check server.js && node --check src/database.js && node --check src/netease-connector.js && node --check src/dictionary-service.js && node --check src/learning-engine.js && node --check public/app.js",
+    "check": "node --check server.js && node --check src/database.js && node --check src/netease-connector.js && node --check src/dictionary-service.js && node --check src/learning-engine.js && node --check public/mobile-runtime.js && node --check public/app.js",
     "dictionary": "node scripts/setup-dictionary.js",
-    "migrate:playback": "node scripts/migrate-playback-ids.js"
+    "migrate:playback": "node scripts/migrate-playback-ids.js",
+    "mobile:assets": "node scripts/prepare-mobile-assets.js",
+    "mobile:sync": "npm run mobile:assets && cap sync",
+    "mobile:doctor": "cap doctor",
+    "android:add": "npm run mobile:assets && cap add android",
+    "android:open": "cap open android",
+    "android:run": "npm run mobile:assets && cap run android",
+    "ios:add": "npm run mobile:assets && cap add ios",
+    "ios:open": "cap open ios"
   },
   "optionalDependencies": {
     "@music163/ncm-cli": "0.1.6"
   },
   "engines": {
     "node": ">=22"
+  },
+  "dependencies": {
+    "@capacitor/android": "^8.5.0",
+    "@capacitor/app": "^8.1.1",
+    "@capacitor/core": "^8.5.0",
+    "@capacitor/haptics": "^8.0.2",
+    "@capacitor/ios": "^8.5.0",
+    "@capacitor/preferences": "^8.0.1",
+    "@capacitor/splash-screen": "^8.0.2",
+    "@capacitor/status-bar": "^8.0.3"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "^8.5.0"
   }
 }
-
