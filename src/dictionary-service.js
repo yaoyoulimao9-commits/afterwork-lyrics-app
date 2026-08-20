@@ -220,4 +220,3 @@ function createDictionaryService(projectDir) {
 }
 
 module.exports = { createDictionaryService, normalizeTerm, tokensWithOffsets, POS_LABELS };
-

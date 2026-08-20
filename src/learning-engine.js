@@ -116,4 +116,3 @@ function createLearningContent(payload) {
 }
 
 module.exports = { parseLrc, buildKnowledge, createLearningContent };
-

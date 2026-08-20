@@ -972,4 +972,3 @@ function createDatabase(dbPath) {
 }
 
 module.exports = { createDatabase };
-

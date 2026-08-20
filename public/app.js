@@ -5,6 +5,7 @@ const toastRegion = document.querySelector('#toastRegion');
 const state = {
   authMode: 'login',
   registrationEnabled: true,
+  native: { isNative: false, platform: 'web', apiBase: '', hasApiBase: false, hasSession: false },
   view: 'home',
   homeMode: 'library',
   bootstrap: null,
@@ -23,6 +24,7 @@ const state = {
 
 let audioElement = null;
 let activeLyricIndex = -1;
+let nativeBackButtonInstalled = false;
 
 const partOfSpeechLabels = {
   verb: '动词', noun: '名词', adjective: '形容词', adverb: '副词', preposition: '介词',
@@ -76,10 +78,31 @@ function applyTheme() {
 }
 
 async function api(path, options = {}) {
-  const response = await fetch(path, {
-    ...options,
-    headers: { 'Content-Type': 'application/json', ...(options.headers || {}) },
-  });
+  const mobile = window.AfterworkNative;
+  if (mobile?.ready) {
+    await mobile.ready;
+    state.native = mobile.snapshot();
+  }
+  const url = mobile?.apiUrl ? mobile.apiUrl(path) : path;
+  let response;
+  try {
+    response = await fetch(url, {
+      ...options,
+      credentials: state.native.isNative ? 'omit' : 'same-origin',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(mobile?.requestHeaders?.() || {}),
+        ...(options.headers || {}),
+      },
+    });
+  } catch (cause) {
+    const error = new Error(state.native.isNative
+      ? '无法连接应用服务器，请检查服务器网址与网络'
+      : '无法连接后端服务');
+    error.code = 'NETWORK_ERROR';
+    error.detail = cause?.message || '';
+    throw error;
+  }
   let payload;
   try { payload = await response.json(); } catch { payload = null; }
   if (!response.ok || !payload?.ok) {
@@ -130,6 +153,7 @@ function renderShell(content) {
         </div>
         <div class="top-actions">
           <span class="connector-pill ${ready ? 'ready' : ''}"><i></i>${ready ? '网易云连接器已启用' : '网易云待配置'}</span>
+          ${state.native.isNative ? '<button class="icon-btn" data-action="server-settings" aria-label="服务器设置" title="服务器设置">⌁</button>' : ''}
           <button class="icon-btn" data-action="theme" aria-label="切换视觉主题" title="视觉主题">✣</button>
         </div>
       </header>
@@ -274,6 +298,7 @@ function phraseChipsMarkup(line, items) {
 function lyricsPageMarkup() {
   const track = state.track;
   const isNetease = String(track.playlist_source).startsWith('netease');
+  const playerLabel = state.native.isNative ? 'App 内播放' : '网易云在线播放';
   const playback = state.playback.trackId === track.id ? state.playback : { currentTime: 0, duration: track.duration_ms / 1000, playing: false, webUrl: '', error: '' };
   return `<section class="page"><div class="lyrics-page">
     <div class="lyrics-header">
@@ -283,11 +308,11 @@ function lyricsPageMarkup() {
     <div class="player-strip player-real ${playback.error ? 'has-error' : ''}">
       <button class="round-play" data-action="toggle-play" aria-label="${playback.playing ? '暂停' : '播放'}" ${isNetease ? '' : 'disabled'}>${playback.playing ? 'Ⅱ' : '▶'}</button>
       <div class="player-main">
-        <div class="player-meta"><strong>${isNetease ? '网易云在线播放' : '演示歌曲无音频'}</strong><span id="playerStatus">${escapeHtml(playback.error || (isNetease ? '点击播放，边听边学' : '仅用于体验学习流程'))}</span></div>
+        <div class="player-meta"><strong>${isNetease ? playerLabel : '演示歌曲无音频'}</strong><span id="playerStatus">${escapeHtml(playback.error || (isNetease ? '点击播放，边听边学' : '仅用于体验学习流程'))}</span></div>
         <div class="timeline-row"><span id="elapsedTime">${formatTime(playback.currentTime)}</span><input id="audioSeek" class="audio-seek" type="range" min="0" max="${Math.max(1, playback.duration || track.duration_ms / 1000)}" value="${playback.currentTime || 0}" step="0.1" aria-label="音乐进度"><span id="durationTime">${formatTime(playback.duration || track.duration_ms / 1000)}</span></div>
       </div>
       <select id="audioSpeed" class="speed-select" aria-label="播放速度"><option value="0.75">0.75×</option><option value="1" selected>1×</option><option value="1.25">1.25×</option></select>
-      <audio id="trackAudio" preload="metadata"></audio>
+      <audio id="trackAudio" preload="metadata" playsinline></audio>
       ${playback.webUrl ? `<a class="netease-link" href="${escapeHtml(playback.webUrl)}" target="_blank" rel="noreferrer">网易云打开 ↗</a>` : ''}
     </div>
     ${playback.error && playback.embedUrl ? `<div class="netease-embed"><strong>版权备用播放器</strong><span>这首歌无法通过网页音轨直播，可在下方网易云官方播放器手动点播；此时歌词不能自动跟随。</span><iframe src="${escapeHtml(playback.embedUrl)}" title="网易云音乐官方播放器" loading="lazy" allow="autoplay"></iframe></div>` : ''}
@@ -445,10 +470,57 @@ function renderAuth(mode = state.authMode) {
         <button class="primary-btn wide" type="submit">${registering ? '注册并进入' : '登录'}</button>
       </form>
       ${state.registrationEnabled ? `<button class="auth-switch" data-action="auth-mode" data-mode="${registering ? 'login' : 'register'}">${registering ? '已有账户？返回登录' : '第一次使用？创建账户'}</button>` : `<p class="auth-closed">公开访问模式 · 仅限已有账户登录</p>`}
-      <p class="auth-footnote">密码只以加盐摘要保存在后端，浏览器使用 HttpOnly 安全会话。</p>
+      ${state.native.isNative ? `<button class="auth-switch server-switch" data-action="server-settings">服务器：${escapeHtml(state.native.apiBase || '尚未设置')} · 修改</button>` : ''}
+      <p class="auth-footnote">密码只以加盐摘要保存在后端。${state.native.isNative ? 'App 通过 HTTPS 访问后端，学习数据跟随账户保存。' : '浏览器使用 HttpOnly 安全会话。'}</p>
     </div>
   </section>`;
   app.querySelector('input')?.focus();
+}
+
+function renderServerSetup(message = '') {
+  const current = state.native.apiBase || '';
+  app.innerHTML = `<section class="auth-screen server-setup-screen">
+    <div class="auth-poster" aria-hidden="true">
+      <div class="auth-burst">APP!</div>
+      <div class="auth-record"><span>下班<br>说</span></div>
+      <p>MOBILE<br>READY</p>
+    </div>
+    <div class="auth-panel">
+      <div class="brand auth-brand"><div class="logo-sticker">下班<br>说</div><div><h1>连接学习服务器</h1><p>首次安装只需要设置一次</p></div></div>
+      <p class="eyebrow">SECURE API · ${escapeHtml(state.native.platform || 'APP')}</p>
+      <h2>让 App 找到你的数据</h2>
+      <p class="auth-copy">请输入部署后端的 HTTPS 地址。它负责登录、歌单、歌词、收藏和练习进度；临时 Cloudflare 地址更换后需要在这里更新。</p>
+      <form id="serverForm" class="auth-form">
+        <div class="field"><label for="serverUrl">服务器 HTTPS 地址</label><input id="serverUrl" name="apiBase" type="url" inputmode="url" value="${escapeHtml(current)}" placeholder="https://api.example.com" required></div>
+        <div id="serverError">${message ? `<p class="form-error"><strong>${escapeHtml(message)}</strong></p>` : ''}</div>
+        <button class="primary-btn wide" type="submit">验证并保存</button>
+      </form>
+      ${current ? '<button class="auth-switch" data-action="back-auth">返回登录</button>' : ''}
+      <p class="auth-footnote">正式发布必须使用稳定域名和 HTTPS。应用不会把服务器的网易云私钥写进安装包。</p>
+    </div>
+  </section>`;
+  app.querySelector('input')?.focus();
+}
+
+async function installNativeBackButton() {
+  if (!state.native.isNative || nativeBackButtonInstalled) return;
+  nativeBackButtonInstalled = true;
+  await window.AfterworkNative.onBackButton(async () => {
+    if (modalRoot.innerHTML) return closeModal();
+    if (state.homeMode === 'lyrics') {
+      audioElement?.pause();
+      state.homeMode = 'playlist';
+      state.track = null;
+      return render();
+    }
+    if (state.homeMode === 'playlist') {
+      state.homeMode = 'library';
+      state.playlist = null;
+      return render();
+    }
+    if (state.view !== 'home') return switchView('home');
+    return window.AfterworkNative.exitApp();
+  });
 }
 
 function updatePlayerUi() {
@@ -511,6 +583,22 @@ function initLyricsPlayer() {
     audioElement.playbackRate = Number(event.target.value || 1);
     toast(`播放速度已切换为 ${event.target.value}×`);
   });
+  if ('mediaSession' in navigator) {
+    try {
+      navigator.mediaSession.metadata = new MediaMetadata({
+        title: state.track.title,
+        artist: state.track.artist,
+        album: state.track.playlist_name,
+      });
+      navigator.mediaSession.setActionHandler('play', () => togglePlayback());
+      navigator.mediaSession.setActionHandler('pause', () => togglePlayback());
+      navigator.mediaSession.setActionHandler('seekto', (details) => {
+        if (!audioElement || !Number.isFinite(details.seekTime)) return;
+        audioElement.currentTime = details.seekTime;
+        updatePlayerUi();
+      });
+    } catch {}
+  }
   updatePlayerUi();
 }
 
@@ -755,9 +843,14 @@ document.addEventListener('click', async (event) => {
   const id = Number(trigger.dataset.id);
 
   try {
+    if (state.native.isNative) window.AfterworkNative?.impact?.('Light');
     if (action === 'auth-mode') return renderAuth(trigger.dataset.mode);
+    if (action === 'server-settings') return renderServerSetup();
+    if (action === 'back-auth') return renderAuth(state.authMode);
     if (action === 'logout') {
       await api('/api/auth/logout', { method: 'POST' });
+      await window.AfterworkNative?.clearSessionToken?.();
+      if (window.AfterworkNative?.snapshot) state.native = window.AfterworkNative.snapshot();
       state.bootstrap = null;
       state.collections = null;
       state.playlist = null;
@@ -870,6 +963,39 @@ document.addEventListener('click', async (event) => {
 });
 
 document.addEventListener('submit', async (event) => {
+  if (event.target.id === 'serverForm') {
+    event.preventDefault();
+    const form = event.target;
+    const button = form.querySelector('[type="submit"]');
+    const errorBox = form.querySelector('#serverError');
+    button.disabled = true;
+    button.textContent = '正在验证服务器…';
+    errorBox.innerHTML = '';
+    try {
+      const previousBase = state.native.apiBase;
+      const apiBase = new FormData(form).get('apiBase');
+      state.native = await window.AfterworkNative.setApiBase(apiBase);
+      if (previousBase && previousBase !== state.native.apiBase) {
+        await window.AfterworkNative.clearSessionToken();
+        state.native = window.AfterworkNative.snapshot();
+      }
+      const health = await api('/api/health');
+      if (health.status !== 'ok') throw new Error('服务器健康检查未通过');
+      const auth = await api('/api/auth/status');
+      state.registrationEnabled = auth.registrationEnabled !== false;
+      if (auth.authenticated) {
+        state.bootstrap = await api('/api/bootstrap');
+        render();
+      } else renderAuth('login');
+      toast('服务器连接成功');
+    } catch (error) {
+      errorBox.innerHTML = `<p class="form-error"><strong>${escapeHtml(error.message)}</strong>${error.detail ? `<br><small>${escapeHtml(error.detail)}</small>` : ''}</p>`;
+    } finally {
+      button.disabled = false;
+      button.textContent = '验证并保存';
+    }
+    return;
+  }
   if (event.target.id !== 'authForm') return;
   event.preventDefault();
   const form = event.target;
@@ -881,7 +1007,10 @@ document.addEventListener('submit', async (event) => {
   errorBox.innerHTML = '';
   try {
     const values = Object.fromEntries(new FormData(form));
-    await api(`/api/auth/${mode}`, { method: 'POST', body: JSON.stringify(values) });
+    const auth = await api(`/api/auth/${mode}`, { method: 'POST', body: JSON.stringify(values) });
+    if (auth.sessionToken) {
+      state.native = await window.AfterworkNative.setSessionToken(auth.sessionToken);
+    }
     state.bootstrap = await api('/api/bootstrap');
     state.view = 'home';
     state.homeMode = 'library';
@@ -909,13 +1038,22 @@ document.addEventListener('keydown', async (event) => {
 (async function init() {
   applyTheme();
   try {
+    if (window.AfterworkNative?.ready) state.native = await window.AfterworkNative.ready;
+    await installNativeBackButton();
+    if (state.native.isNative && !state.native.hasApiBase) return renderServerSetup();
     const auth = await api('/api/auth/status');
     state.registrationEnabled = auth.registrationEnabled !== false;
-    if (!auth.authenticated) return renderAuth('login');
+    if (!auth.authenticated) {
+      if (state.native.hasSession) {
+        await window.AfterworkNative.clearSessionToken();
+        state.native = window.AfterworkNative.snapshot();
+      }
+      return renderAuth('login');
+    }
     state.bootstrap = await api('/api/bootstrap');
     return render();
   } catch (error) {
+    if (state.native.isNative) return renderServerSetup(error.message);
     app.innerHTML = `<section class="loading-state"><div class="logo-sticker">下班<br>说</div><h2>后端还没有启动</h2><p>${escapeHtml(error.message)}</p><p><code>npm start</code> 后刷新此页面。</p></section>`;
   }
 })();
-
